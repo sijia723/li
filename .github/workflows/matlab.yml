@@ -1,0 +1,36 @@
+name: MATLAB NDVI export
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/matlab.yml'
+permissions:
+  contents: read
+jobs:
+  native-export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reassemble and verify input
+        run: |
+          cat input.part01 input.part02 input.part03 input.part04 > MATLAB_native_ready.zip
+          echo '4ac2c5057e5dc5efe2a5aa777d54777ce03c30700978030754fead5ed729e89b  MATLAB_native_ready.zip' | sha256sum -c -
+          unzip -q MATLAB_native_ready.zip
+      - uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2025b
+      - name: Execute native MATLAB export
+        uses: matlab-actions/run-command@v3
+        with:
+          command: run_native_matlab
+      - name: Save actual results and log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATLAB-native-results
+          path: |
+            MATLAB_native_results/
+            run_native_matlab.m
+          retention-days: 7
+          if-no-files-found: warn
