@@ -1,0 +1,85 @@
+name: MATLAB MODIS independent export
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/matlab_modis.yml'
+permissions:
+  contents: read
+jobs:
+  modis-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source package and prepare lossless TIFFs
+        run: |
+          set -euo pipefail
+          cat input.part01 input.part02 input.part03 input.part04 > MATLAB_native_ready.zip
+          echo '4ac2c5057e5dc5efe2a5aa777d54777ce03c30700978030754fead5ed729e89b  MATLAB_native_ready.zip' | sha256sum -c -
+          unzip -q MATLAB_native_ready.zip 'results/MODIS*.tif'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-gdal python3-numpy
+          /usr/bin/python3 - <<'PY' | tee dense_modis_audit.txt
+          from osgeo import gdal
+          from pathlib import Path
+          import numpy as np
+          import os
+          gdal.UseExceptions()
+          paths = sorted(Path('results').glob('MODIS*.tif'))
+          assert len(paths) == 2
+          for p in paths:
+              q = p.with_name(p.stem + '_dense.tif')
+              a = gdal.Open(str(p))
+              b = gdal.Translate(str(q), a, creationOptions=['TILED=NO','COMPRESS=NONE','SPARSE_OK=FALSE'])
+              b = None
+              b = gdal.Open(str(q))
+              assert a.GetGeoTransform() == b.GetGeoTransform()
+              assert a.GetRasterBand(1).GetNoDataValue() == b.GetRasterBand(1).GetNoDataValue()
+              assert np.array_equal(a.ReadAsArray(),b.ReadAsArray(),equal_nan=True)
+              print(p.name, 'all source and dense TIFF pixels exactly equal')
+              a = b = None
+              os.replace(q,p)
+          PY
+          cat > run_native_modis.m <<'MATLAB'
+          function run_native_modis
+          mkdir('MATLAB_MODIS_results');
+          diary(fullfile('MATLAB_MODIS_results','MATLAB_MODIS_log.txt'));
+          finish = onCleanup(@() diary('off'));
+          fprintf('MATLAB version: %s\n', version);
+          jobs = {'MODIS_20131203_NDVI_QA.tif','NDVI_20131203',282018; 'MODIS_20131219_NDVI_QA.tif','NDVI_20131219',239519};
+          out = fullfile('MATLAB_MODIS_results','MODIS.xlsx');
+          for k=1:size(jobs,1)
+              t=Tiff(fullfile('results',jobs{k,1}),'r');
+              A=read(t); close(t);
+              assert(isa(A,'single') && isequal(size(A),[583,832]));
+              A=double(A);
+              A(A==-9999 | ~isfinite(A) | A<-1 | A>1)=NaN;
+              good=isfinite(A);
+              assert(nnz(good)==jobs{k,3});
+              writematrix(A,out,'Sheet',jobs{k,2},'Range','A1','UseExcel',false);
+              B=readmatrix(out,'Sheet',jobs{k,2},'Range','A1:AEZ583','UseExcel',false);
+              assert(isequal(size(A),size(B)) && isequal(isnan(A),isnan(B)));
+              assert(max(abs(A(good)-B(good))) < 1e-10);
+              fprintf('VERIFIED %s: %d x %d; valid=%d; mean=%.10f; all cells validated\n',jobs{k,2},size(A,1),size(A,2),nnz(good),mean(A,'all','omitnan'));
+          end
+          fprintf('Finished: %s\n',char(datetime('now')));
+          end
+          MATLAB
+      - uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2025b
+      - name: Execute MODIS native MATLAB export
+        uses: matlab-actions/run-command@v3
+        with:
+          command: run_native_modis
+      - name: Save MODIS Excel and verification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATLAB-MODIS-independent
+          path: |
+            MATLAB_MODIS_results/
+            run_native_modis.m
+            dense_modis_audit.txt
+          retention-days: 7
