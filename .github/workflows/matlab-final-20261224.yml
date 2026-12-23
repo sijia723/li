@@ -1,0 +1,36 @@
+name: MATLAB final FLAASH MRT NDVI export
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/matlab-final-20261224.yml'
+permissions:
+  contents: read
+jobs:
+  native-export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reassemble and verify final input
+        shell: bash
+        run: |
+          cat final_input.part01 final_input.part02 final_input.part03 final_input.part04 > final_input.zip
+          echo 'a954e81526390002d6db2b29fd44a2c6d22569c88776d3c287294ec5e92ac304  final_input.zip' | sha256sum --check
+          unzip -t final_input.zip
+          unzip -q final_input.zip -d final_work
+          ls -l final_work/results
+      - uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2025b
+      - uses: matlab-actions/run-command@v3
+        with:
+          command: cd('final_work'); run_native_matlab
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MATLAB-final-FLAASH-MRT-results
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            final_work/MATLAB_native_results/
+            final_work/run_native_matlab.m
