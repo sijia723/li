@@ -17,6 +17,35 @@ jobs:
           cat input.part01 input.part02 input.part03 input.part04 > MATLAB_native_ready.zip
           echo '4ac2c5057e5dc5efe2a5aa777d54777ce03c30700978030754fead5ed729e89b  MATLAB_native_ready.zip' | sha256sum -c -
           unzip -q MATLAB_native_ready.zip
+      - name: Materialize sparse TIFF tiles without changing pixels
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-gdal python3-numpy
+          /usr/bin/python3 - <<'PY' | tee dense_tiff_audit.txt
+          from osgeo import gdal
+          from pathlib import Path
+          import numpy as np
+          import os
+          gdal.UseExceptions()
+          paths = sorted(Path('results').glob('*.tif'))
+          assert len(paths) == 3
+          for p in paths:
+              q = p.with_name(p.stem + '_dense.tif')
+              a = gdal.Open(str(p))
+              b = gdal.Translate(str(q), a, creationOptions=['TILED=NO','COMPRESS=NONE','SPARSE_OK=FALSE'])
+              b = None
+              b = gdal.Open(str(q))
+              assert a.RasterXSize == b.RasterXSize and a.RasterYSize == b.RasterYSize
+              assert a.GetGeoTransform() == b.GetGeoTransform()
+              assert a.GetRasterBand(1).GetNoDataValue() == b.GetRasterBand(1).GetNoDataValue()
+              for y in range(0,a.RasterYSize,128):
+                  n = min(128,a.RasterYSize-y)
+                  assert np.array_equal(a.ReadAsArray(0,y,a.RasterXSize,n), b.ReadAsArray(0,y,b.RasterXSize,n), equal_nan=True)
+              print(p.name, 'all source and dense TIFF pixels exactly equal')
+              a = b = None
+              os.replace(q,p)
+          PY
       - uses: matlab-actions/setup-matlab@v3
         with:
           release: R2025b
@@ -32,5 +61,6 @@ jobs:
           path: |
             MATLAB_native_results/
             run_native_matlab.m
+            dense_tiff_audit.txt
           retention-days: 7
           if-no-files-found: warn
