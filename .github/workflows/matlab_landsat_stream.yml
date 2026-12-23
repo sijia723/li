@@ -1,0 +1,143 @@
+name: MATLAB Landsat streamed XLSX
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/matlab_landsat_stream.yml'
+permissions:
+  contents: read
+jobs:
+  landsat-stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Materialize lossless Landsat TIFF
+        run: |
+          set -euo pipefail
+          cat input.part01 input.part02 input.part03 input.part04 > MATLAB_native_ready.zip
+          echo '4ac2c5057e5dc5efe2a5aa777d54777ce03c30700978030754fead5ed729e89b  MATLAB_native_ready.zip' | sha256sum -c -
+          unzip -q MATLAB_native_ready.zip 'results/Landsat_NDVI_30m.tif'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-gdal python3-numpy
+          /usr/bin/python3 - <<'PY' | tee dense_landsat_audit.txt
+          from osgeo import gdal
+          import numpy as np
+          gdal.UseExceptions()
+          a=gdal.Open('results/Landsat_NDVI_30m.tif')
+          b=gdal.Translate('results/Landsat_dense.tif',a,creationOptions=['TILED=NO','COMPRESS=NONE','SPARSE_OK=FALSE'])
+          b=None
+          b=gdal.Open('results/Landsat_dense.tif')
+          assert (a.RasterXSize,a.RasterYSize)==(b.RasterXSize,b.RasterYSize)==(6922,4849)
+          assert a.GetGeoTransform()==b.GetGeoTransform()
+          assert a.GetRasterBand(1).GetNoDataValue()==b.GetRasterBand(1).GetNoDataValue()
+          for y in range(0,4849,128):
+              n=min(128,4849-y)
+              assert np.array_equal(a.ReadAsArray(0,y,6922,n),b.ReadAsArray(0,y,6922,n),equal_nan=True)
+          print('All Landsat source and dense TIFF pixels exactly equal')
+          PY
+          cat > run_native_landsat_stream.m <<'MATLAB'
+          function run_native_landsat_stream
+          % Native MATLAB: read Float32 TIFF, stream complete OOXML worksheet
+          % by row, and package a genuine XLSX. Missing pixels are blank.
+          dst=fullfile(pwd,'MATLAB_Landsat_stream_results'); mkdir(dst);
+          diary(fullfile(dst,'MATLAB_Landsat_stream_log.txt'));
+          q=onCleanup(@() diary('off'));
+          fprintf('MATLAB version: %s\n',version);
+          t=Tiff(fullfile('results','Landsat_dense.tif'),'r');
+          A=read(t); close(t);
+          assert(isa(A,'single') && isequal(size(A),[4849,6922]));
+          bad=A==-9999 | ~isfinite(A) | A<-1 | A>1; A(bad)=NaN;
+          assert(nnz(~bad)==20333514);
+          fprintf('Read exact grid: %d x %d; valid=%d; mean=%.10f\n',size(A,1),size(A,2),nnz(~bad),mean(double(A),'all','omitnan'));
+          pkg=fullfile(pwd,'xlsx_package'); mkdir(pkg); mkdir(fullfile(pkg,'_rels')); mkdir(fullfile(pkg,'xl')); mkdir(fullfile(pkg,'xl','_rels')); mkdir(fullfile(pkg,'xl','worksheets'));
+          xml='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+          writeText(fullfile(pkg,'[Content_Types].xml'),[xml '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>']);
+          writeText(fullfile(pkg,'_rels','.rels'),[xml '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>']);
+          writeText(fullfile(pkg,'xl','workbook.xml'),[xml '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="NDVI" sheetId="1" r:id="rId1"/></sheets></workbook>']);
+          writeText(fullfile(pkg,'xl','_rels','workbook.xml.rels'),[xml '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>']);
+          cols=strings(1,size(A,2));
+          for c=1:numel(cols), cols(c)=excelColumn(c); end
+          f=fopen(fullfile(pkg,'xl','worksheets','sheet1.xml'),'w'); assert(f>=0);
+          fprintf(f,'%s<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:%s%d"/><sheetData>\n',xml,char(cols(end)),size(A,1));
+          count=0;
+          for r=1:size(A,1)
+              good=~bad(r,:); refs=cols(good)+string(r); vals=double(A(r,good));
+              fprintf(f,'<row r="%d">',r);
+              if ~isempty(vals)
+                  parts=compose('<c r="%s"><v>%.17g</v></c>',refs(:),vals(:));
+                  assert(numel(parts)==nnz(good));
+                  fprintf(f,'%s',char(strjoin(parts,'')));
+              end
+              fprintf(f,'</row>\n'); count=count+nnz(good);
+              if mod(r,500)==0, fprintf('Rows exported: %d / %d; values=%d\n',r,size(A,1),count); end
+          end
+          fprintf(f,'</sheetData></worksheet>\n'); fclose(f);
+          assert(count==20333514);
+          z=fullfile(dst,'Landsat.zip'); zip(z,{'[Content_Types].xml','_rels/.rels','xl/workbook.xml','xl/_rels/workbook.xml.rels','xl/worksheets/sheet1.xml'},pkg);
+          [ok,msg]=movefile(z,fullfile(dst,'Landsat.xlsx')); assert(ok,msg);
+          fprintf('Landsat.xlsx complete; numeric cells=%d; time=%s\n',count,char(datetime('now')));
+          end
+          function writeText(path,s)
+          f=fopen(path,'w'); assert(f>=0); fprintf(f,'%s',s); fclose(f);
+          end
+          function s=excelColumn(c)
+          s=''; while c>0, c=c-1; s=[char(65+mod(c,26)),s]; c=floor(c/26); end
+          end
+          MATLAB
+      - uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2025b
+      - name: Execute native MATLAB Landsat XLSX export
+        uses: matlab-actions/run-command@v3
+        with:
+          command: run_native_landsat_stream
+      - name: Independently verify every XLSX cell against original TIFF
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY' | tee MATLAB_Landsat_stream_results/independent_verification.txt
+          from osgeo import gdal
+          import numpy as np, zipfile, re
+          from xml.etree import ElementTree as ET
+          src=gdal.Open('results/Landsat_NDVI_30m.tif')
+          def colname(c):
+              s=''
+              while c:
+                  c,r=divmod(c-1,26); s=chr(65+r)+s
+              return s.encode()
+          cols=[colname(c) for c in range(1,6923)]
+          p='MATLAB_Landsat_stream_results/Landsat.xlsx'
+          count=0; row=0
+          pattern=re.compile(rb'<c r="([A-Z]+)(\d+)"><v>([^<]+)</v></c>')
+          with zipfile.ZipFile(p) as z:
+              for name in ['[Content_Types].xml','_rels/.rels','xl/workbook.xml','xl/_rels/workbook.xml.rels']:
+                  ET.fromstring(z.read(name))
+              with z.open('xl/worksheets/sheet1.xml') as f:
+                  header=next(f)
+                  assert b'dimension ref="A1:'+cols[-1]+b'4849"' in header
+                  for line in f:
+                      if line.startswith(b'</sheetData>'): break
+                      row+=1; r=str(row).encode()
+                      assert line.startswith(b'<row r="'+r+b'">') and line.rstrip().endswith(b'</row>')
+                      a=src.ReadAsArray(0,row-1,6922,1).ravel().astype(float)
+                      valid=np.isfinite(a)&(a>=-1)&(a<=1)
+                      ids=np.flatnonzero(valid); cells=pattern.findall(line)
+                      assert len(cells)==len(ids)
+                      assert all(c[0]==cols[i] and c[1]==r for i,c in zip(ids,cells))
+                      values=np.fromiter((float(c[2]) for c in cells),dtype=float,count=len(cells))
+                      assert np.array_equal(values,a[valid])
+                      count+=len(cells)
+                      if row%500==0: print('Rows independently checked:',row,flush=True)
+              assert row==4849 and count==20333514
+          print('PASS: full 4849 x 6922 worksheet; 20,333,514 valid numeric cells; all values and blank positions exactly match source')
+          PY
+      - name: Save actual Landsat results and verification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATLAB-Landsat-stream
+          path: |
+            MATLAB_Landsat_stream_results/
+            run_native_landsat_stream.m
+            dense_landsat_audit.txt
+          retention-days: 7
