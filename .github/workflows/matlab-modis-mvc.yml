@@ -1,0 +1,71 @@
+name: MATLAB MODIS maximum value composite
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/matlab-modis-mvc.yml'
+permissions:
+  contents: read
+jobs:
+  native-export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reassemble verified input and prepare generic MATLAB script
+        shell: bash
+        run: |
+          cat final_input.part01 final_input.part02 final_input.part03 final_input.part04 > final_input.zip
+          echo 'a954e81526390002d6db2b29fd44a2c6d22569c88776d3c287294ec5e92ac304 final_input.zip' | sha256sum --check
+          unzip -q final_input.zip -d final_work
+          cat > final_work/run_modis_mvc.m <<'MATLAB'
+          function run_modis_mvc
+          root=fileparts(mfilename('fullpath'));
+          dest=fullfile(root,'MODIS_MVC_results');
+          mkdir(dest);
+          diary(fullfile(dest,'MATLAB_MVC_runtime_log.txt'));
+          cleanup=onCleanup(@() diary('off'));
+          fprintf('MATLAB version: %s\n',version);
+          dates={'20131203','20131219'};
+          P=cell(1,2);
+          for i=1:2
+              t=Tiff(fullfile(root,'results',['MODIS_',dates{i},'_NDVI_QA.tif']),'r');
+              A=read(t); close(t);
+              assert(isa(A,'single') && isequal(size(A),[583 832]));
+              A=double(A);
+              valid=isfinite(A) & A>=-1 & A<=1;
+              A(valid)=max(A(valid),0);
+              A(~valid)=-9999;
+              P{i}=A;
+          end
+          M=(P{1}>=P{2}).*P{1}+(P{1}<P{2}).*P{2};
+          sheets={'NDVI_MVC','NDVI_20131203','NDVI_20131219'};
+          values={M,P{1},P{2}};
+          counts=[292521 282156 239588];
+          f=fullfile(dest,'MODIS.xlsx');
+          for k=1:3
+              A=values{k}; A(A==-9999)=NaN;
+              assert(nnz(isfinite(A))==counts(k));
+              writematrix(A,f,'Sheet',sheets{k},'Range','A1','UseExcel',false);
+              B=readmatrix(f,'Sheet',sheets{k},'Range','A1:AEZ583','UseExcel',false);
+              assert(isequal(size(B),size(A)) && isequal(isnan(B),isnan(A)));
+              err=max(abs(B(isfinite(A))-A(isfinite(A))));
+              assert(err<1e-12);
+              fprintf('VERIFIED %s: %d x %d; valid=%d; mean=%.10f; max error=%.17g\n',sheets{k},size(A,1),size(A,2),counts(k),mean(A,'all','omitnan'),err);
+          end
+          fprintf('Finished: %s\n',char(datetime('now')));
+          end
+          MATLAB
+      - uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2025b
+      - uses: matlab-actions/run-command@v3
+        with:
+          command: cd('final_work'); run_modis_mvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MATLAB-MODIS-MVC-results
+          if-no-files-found: error
+          path: |
+            final_work/MODIS_MVC_results/
+            final_work/run_modis_mvc.m
